@@ -7,18 +7,13 @@ from torch.func import jvp, vjp
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from tqdm import tqdm
 import re
-import copy
 import pandas as pd
 import gc
 import time
 import torch.multiprocessing as mp
 import os
-from abc import ABC, abstractmethod
-from collections import defaultdict
-from typing import List, Set, Any
+from queue import Empty
 
-
-# TextGrad 替代了原本的数值梯度优化，不再需要 peft 微调参数
 from peft import get_peft_model, LoraConfig, TaskType
 from peft.tuners.lora import LoraLayer
 try:
@@ -229,7 +224,8 @@ def get_math_questions():
 
 def get_math_500_questions():
     try:
-        data = load_dataset("/mnt/bn/code-generation-100t-hl/weichenxing/ROSA/dataset/datasets--HuggingFaceH4--MATH-500", split="test")
+        path = os.path.join(os.path.dirname(__file__), "dataset", "datasets--HuggingFaceH4--MATH-500", "test.jsonl")
+        data = load_dataset("json", data_files={"test": path}, split="test")
         data = data.map(lambda x: { 
             'problem': x['problem'] + instruction_following,
             'solution': x['solution'],
@@ -444,159 +440,8 @@ def get_MT_MATH100_questions():
         return None
         
 ################################################################################
-# 3.1 TextGrad Optimizer and Structures
+# 3.1 ROSA2 critique generation
 ################################################################################
-
-# --- Basic Structures for TextGrad ---
-
-class TextualGradient:
-    def __init__(self, value: str):
-        self.value = value
-
-class Variable:
-    def __init__(self, value: str, role_description: str = ""):
-        self.value = value
-        self.role_description = role_description
-        self.gradients: Set[TextualGradient] = set()
-    
-    def set_value(self, new_value: str):
-        self.value = new_value
-        # Usually, gradients are cleared by the optimizer, but for safety in this loop
-        # we can consider them consumed when the value updates.
-    
-    def add_gradient(self, gradient: TextualGradient):
-        self.gradients.add(gradient)
-
-# --- Prompts and Constants ---
-
-GLOSSARY_TEXT = """
-### Glossary of tags that will be sent to you:
-# - <LM_SYSTEM_PROMPT>: The system prompt for the language model.
-# - <LM_INPUT>: The input to the language model.
-# - <LM_OUTPUT>: The output of the language model.
-# - <FEEDBACK>: The feedback to the variable.
-# - <CONVERSATION>: The conversation history.
-# - <FOCUS>: The focus of the optimization.
-# - <ROLE>: The role description of the variable."""
-
-OPTIMIZER_SYSTEM_PROMPT = (
-    "You are part of an optimization system that improves text (i.e., variable) by analyzing how the responses evolve across multiple iterations. "
-    "Your goal is not just to make a single improvement, but to ensure that the variable evolves naturally and meaningfully over time. "
-    "You MUST give your response by sending the improved variable between {new_variable_start_tag} {{improved variable}} {new_variable_end_tag} tags. "
-    f"{GLOSSARY_TEXT}"
-)
-
-def construct_tgd_prompt(**kwargs):
-    # 简单实现，用于演示
-    prompt = f"Here is the variable you need to improve:\n<VARIABLE>{kwargs.get('variable_value')}</VARIABLE>\n\n"
-    prompt += f"Here is the feedback:\n<FEEDBACK>{kwargs.get('variable_grad')}</FEEDBACK>\n\n"
-    prompt += "Improve the variable based on the feedback."
-    return prompt
-
-# --- Optimizer Classes ---
-
-class Optimizer(ABC):
-    def __init__(self, parameters: List[Variable]):
-        self.parameters = parameters
-    def zero_grad(self):
-        for p in self.parameters:
-            p.gradients = set()
-    @abstractmethod
-    def step(self): pass
-
-class TextualGradientDescent(Optimizer):
-    def __init__(self, 
-                 parameters: List[Variable], 
-                 model,          
-                 tokenizer,      
-                 verbose: int = 0, 
-                 constraints: List[str] = None,
-                 new_variable_tags: List[str] = None):
-        
-        super().__init__(parameters)
-        self.model = model
-        self.tokenizer = tokenizer
-        self.device = model.device
-        self.verbose = verbose
-        self.constraints = constraints or []
-        self.new_variable_tags = new_variable_tags or ["<IMPROVED_VARIABLE>", "</IMPROVED_VARIABLE>"]
-        self.optimizer_system_prompt = OPTIMIZER_SYSTEM_PROMPT.format(
-            new_variable_start_tag=self.new_variable_tags[0],
-            new_variable_end_tag=self.new_variable_tags[1]
-        )
-        self.past_values_dict = defaultdict(list)
-
-    def _get_grad_text(self, variable):
-        # 获取梯度的简化版
-        grads = [g.value for g in variable.gradients]
-        return "\n".join(grads)
-
-    def step(self):
-        """核心：使用 model.generate 进行优化步骤"""
-        for parameter in self.parameters:
-            # 1. 构造 Prompt
-            prompt_content = construct_tgd_prompt(
-                variable_value=parameter.value,
-                variable_grad=self._get_grad_text(parameter),
-                past_values="\n".join(self.past_values_dict[parameter]),
-                new_variable_start_tag=self.new_variable_tags[0],
-                new_variable_end_tag=self.new_variable_tags[1]
-            )
-            
-            # --- 打印出给优化器的 Prompt (Added by user request) ---
-            # print("\n" + "="*40)
-            # print("[Optimizer Step] Sending the following Prompt to LLM for improvement:")
-            # print("-" * 20)
-            # print(prompt_content)
-            # print("-" * 20)
-            # print("="*40 + "\n")
-            # -----------------------------------------------------
-
-            # 2. 使用本地模型生成优化后的结果
-            messages = [
-                {"role": "system", "content": self.optimizer_system_prompt},
-                {"role": "user", "content": prompt_content}
-            ]
-            
-            text_input = self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-            inputs = self.tokenizer([text_input], return_tensors="pt").to(self.device)
-
-            # if self.verbose:
-            #     print(f"\n[Optimizer] Optimizing variable...")
-
-            with torch.no_grad():
-                generated_ids = self.model.generate(
-                    inputs.input_ids,
-                    max_new_tokens=2048,
-                    temperature=0.7,
-                    do_sample=True,
-                    pad_token_id=self.tokenizer.eos_token_id
-                )
-            
-            generated_ids = [out[len(in_ids):] for in_ids, out in zip(inputs.input_ids, generated_ids)]
-            response_text = self.tokenizer.batch_decode(generated_ids, skip_special_tokens=True)[0]
-
-            # 3. 解析结果
-            try:
-                start_tag = self.new_variable_tags[0]
-                end_tag = self.new_variable_tags[1]
-                if start_tag in response_text and end_tag in response_text:
-                    new_value = response_text.split(start_tag)[1].split(end_tag)[0].strip()
-                else:
-                    # Fallback
-                    #print(f"[Warning] Tags not found. Using full response.")
-                    new_value = response_text
-            except Exception as e:
-                #print(f"[Error] Parsing failed: {e}")
-                new_value = parameter.value
-
-            # 4. 更新变量
-            self.past_values_dict[parameter].append(parameter.value)
-            parameter.set_value(new_value)
-            #if self.verbose:
-                #print(f"[Optimizer] Variable updated.")
-
-# --- Critique Generation Helper ---
 
 def generate_critique(model, tokenizer, device, problem, model_answer, ground_truth):
     """
@@ -747,208 +592,60 @@ def calculate_delta_theta_externally_lora_cg(model, hidden_states, logits, pi_st
 # 4. Iterative Problem Solving and Main Evaluation Loop
 ################################################################################
 
-def jaccard_similarity(text1, text2):
-    """Calculates the Jaccard similarity between two texts."""
-    set1 = set(text1.split())
-    set2 = set(text2.split())
-    intersection = len(set1.intersection(set2))
-    union = len(set1.union(set2))
-    return intersection / union if union != 0 else 0
+MAX_TURNS = 10
+
 
 def solve_problem_iteratively(problem_data, model, original_base_model, tokenizer, device):
-    """
-    Simultaneously runs and compares FOUR strategies on the same problem:
-    1. TextGrad: Context Optimization with Critique.
-    2. Base Model: Generic Feedback ("Wrong answer..."), no param update.
-    3. ROSA: Generic Feedback ("Wrong answer...") + LoRA Parameter Update.
-    4. ROSA + TextGrad: Specific Critique Feedback + LoRA Parameter Update.
-    """
+    """Run ROSA2 and return the first successful turn, or None if unsolved."""
     math_problem = problem_data['problem']
     standard_answer = problem_data['answer']
-    MAX_INPUT_LENGTH = 5120
-    
-    # --- Reset ROSA Parameters (Strategy 3 & 4 specific) ---
     for module in model.modules():
         if isinstance(module, LoraLayer):
-            if module.merged: module.unmerge()
-            # Reset both adapters
+            if module.merged:
+                module.unmerge()
             module.reset_lora_parameters('default', init_lora_weights=True)
-            module.reset_lora_parameters('rosa_textgrad', init_lora_weights=True)
 
     reward_model = MathVerifyRewardModel(ground_truth_answer=standard_answer)
-    
-    # --- Initialize ROSA Helper ---
     pi_star_calculator = PiStarCalculator(reward_model, tokenizer, beta=1.0, device=device)
+    messages = [{"role": "user", "content": math_problem + " " + instruction_following}]
 
-    # --- History & State Tracking ---
-    # Strategy 1: TextGrad
-    tg_messages = [{"role": "user", "content": math_problem + " " + instruction_following}]
-    tg_answer_var = None 
-    tg_optimizer = None
-    
-    # Strategy 2: Base Model
-    base_messages = [{"role": "user", "content": math_problem + " " + instruction_following}]
-    
-    # Strategy 3: ROSA
-    rosa_messages = [{"role": "user", "content": math_problem + " " + instruction_following}]
-    
-    # Strategy 4: ROSA + TextGrad
-    rosa_tg_messages = [{"role": "user", "content": math_problem + " " + instruction_following}]
+    for turn in range(1, MAX_TURNS + 1):
+        model.eval()
+        prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        inputs = tokenizer(prompt, return_tensors='pt', max_length=5120, truncation=True).to(device)
+        context_len = inputs.input_ids.shape[1]
+        with torch.no_grad():
+            gen_ids = model.generate(
+                **inputs, max_new_tokens=1024, top_p=0.9, temperature=1.0,
+                pad_token_id=tokenizer.eos_token_id
+            )
+        answer = tokenizer.decode(gen_ids[0, context_len:], skip_special_tokens=True)
+        reward = reward_model.get_reward(answer)
+        if reward == 1.0:
+            return turn
+        if turn == MAX_TURNS:
+            return None
 
-    # Results: [TG_Solved, Base_Solved, ROSA_Solved, ROSA_TG_Solved, TG_Turn, Base_Turn, ROSA_Turn, ROSA_TG_Turn]
-    result = [False, False, False, False, 11, 11, 11, 11]
-    
-    max_turns = 10
-    
-    for turn in range(1, max_turns + 1):
-        # ======================================================================
-        # Step 1: TextGrad Execution (Uses original_base_model)
-        # ======================================================================
-        if not result[0]:
-            if turn == 1:
-                tg_input = tokenizer.apply_chat_template(tg_messages, tokenize=False, add_generation_prompt=True)
-            else:
-                pass 
-            
-            if tg_answer_var is None:
-                tg_inputs = tokenizer(tg_input, return_tensors='pt', max_length=MAX_INPUT_LENGTH, truncation=True).to(device)
-                with torch.no_grad():
-                    gen_ids = original_base_model.generate(**tg_inputs, max_new_tokens=1024, top_p=0.9, temperature=1.0, pad_token_id=tokenizer.eos_token_id)
-                current_text = tokenizer.decode(gen_ids[0, tg_inputs.input_ids.shape[1]:], skip_special_tokens=True)
-                tg_answer_var = Variable(value=current_text)
-                tg_optimizer = TextualGradientDescent([tg_answer_var], original_base_model, tokenizer)
-                tg_messages.append({"role": "assistant", "content": current_text})
-            else:
-                current_text = tg_answer_var.value
-                tg_messages.append({"role": "assistant", "content": current_text})
+        critique = generate_critique(original_base_model, tokenizer, device, math_problem, answer, standard_answer)
+        messages.append({"role": "assistant", "content": answer})
+        messages.append({"role": "user", "content": f"Feedback: {critique}"})
 
-            if reward_model.get_reward(current_text) == 1.0:
-                result[0] = True
-                result[4] = turn
-            
-            if not result[0] and turn < max_turns:
-                critique = generate_critique(original_base_model, tokenizer, device, math_problem, current_text, standard_answer)
-                tg_messages.append({"role": "user", "content": f"Feedback: {critique}"})
-                tg_optimizer.zero_grad()
-                tg_answer_var.add_gradient(TextualGradient(critique))
-                tg_optimizer.step()
-
-        # ======================================================================
-        # Step 2: Base Model Execution (Uses original_base_model)
-        # ======================================================================
-        if not result[1]:
-            base_input = tokenizer.apply_chat_template(base_messages, tokenize=False, add_generation_prompt=True)
-            base_inputs = tokenizer(base_input, return_tensors='pt', max_length=MAX_INPUT_LENGTH, truncation=True).to(device)
-            
+        labels = gen_ids.clone()
+        labels[0, :context_len] = -100
+        pi_star_logits = pi_star_calculator.calculate_pi_star_logits(model, gen_ids, labels, reward)
+        model.train()
+        outputs = model(gen_ids, output_hidden_states=True)
+        delta_theta = calculate_delta_theta_externally_lora_cg(
+            model, outputs.hidden_states[-1], outputs.logits, pi_star_logits, labels
+        )
+        if delta_theta:
+            delta_A, delta_B = delta_theta
             with torch.no_grad():
-                gen_ids = original_base_model.generate(**base_inputs, max_new_tokens=1024, top_p=0.9, temperature=1.0, pad_token_id=tokenizer.eos_token_id)
-            current_text = tokenizer.decode(gen_ids[0, base_inputs.input_ids.shape[1]:], skip_special_tokens=True)
-            
-            base_messages.append({"role": "assistant", "content": current_text})
-            
-            if reward_model.get_reward(current_text) == 1.0:
-                result[1] = True
-                result[5] = turn
-            
-            if not result[1] and turn < max_turns:
-                base_messages.append({"role": "user", "content": "Wrong answer, please rethink and try another way of thinking!"})
+                lm_head = model.get_submodule("base_model.model.lm_head")
+                lm_head.lora_A['default'].weight += delta_A.T
+                lm_head.lora_B['default'].weight += delta_B.T
+        del outputs, pi_star_logits
 
-        # ======================================================================
-        # Step 3: ROSA Execution (Uses PEFT model 'default' adapter)
-        # ======================================================================
-        if not result[2]:
-            model.set_adapter("default")
-            model.eval()
-            rosa_input = tokenizer.apply_chat_template(rosa_messages, tokenize=False, add_generation_prompt=True)
-            rosa_inputs = tokenizer(rosa_input, return_tensors='pt', max_length=MAX_INPUT_LENGTH, truncation=True).to(device)
-            
-            with torch.no_grad():
-                gen_ids = model.generate(**rosa_inputs, max_new_tokens=1024, top_p=0.9, temperature=1.0, pad_token_id=tokenizer.eos_token_id)
-            current_text = tokenizer.decode(gen_ids[0, rosa_inputs.input_ids.shape[1]:], skip_special_tokens=True)
-            
-            rosa_messages.append({"role": "assistant", "content": current_text})
-            
-            reward = reward_model.get_reward(current_text)
-            if reward == 1.0:
-                result[2] = True
-                result[6] = turn
-            
-            if not result[2] and turn < max_turns:
-                rosa_messages.append({"role": "user", "content": "Wrong answer, please rethink and try another way of thinking!"})
-                
-                target_input_ids = gen_ids.to(device)
-                initial_context_len = rosa_inputs.input_ids.shape[1]
-                labels = target_input_ids.clone()
-                labels[0, :initial_context_len] = -100
-                
-                pi_star_logits = pi_star_calculator.calculate_pi_star_logits(model, target_input_ids, labels, reward)
-                
-                model.train()
-                outputs_pre = model(target_input_ids, output_hidden_states=True)
-                
-                delta_theta = calculate_delta_theta_externally_lora_cg(
-                    model, outputs_pre.hidden_states[-1], outputs_pre.logits, pi_star_logits, labels, adapter_name='default'
-                )
-                
-                if delta_theta:
-                    delta_A, delta_B = delta_theta
-                    with torch.no_grad():
-                        lm_head = model.get_submodule("base_model.model.lm_head")
-                        lm_head.lora_A['default'].weight.data += delta_A.T
-                        lm_head.lora_B['default'].weight.data += delta_B.T
-
-        # ======================================================================
-        # Step 4: ROSA + TextGrad Execution (Uses PEFT model 'rosa_textgrad' adapter)
-        # ======================================================================
-        if not result[3]:
-            model.set_adapter("rosa_textgrad")
-            model.eval()
-            rosa_tg_input = tokenizer.apply_chat_template(rosa_tg_messages, tokenize=False, add_generation_prompt=True)
-            rosa_tg_inputs = tokenizer(rosa_tg_input, return_tensors='pt', max_length=MAX_INPUT_LENGTH, truncation=True).to(device)
-            
-            with torch.no_grad():
-                gen_ids = model.generate(**rosa_tg_inputs, max_new_tokens=1024, top_p=0.9, temperature=1.0, pad_token_id=tokenizer.eos_token_id)
-            current_text = tokenizer.decode(gen_ids[0, rosa_tg_inputs.input_ids.shape[1]:], skip_special_tokens=True)
-            
-            rosa_tg_messages.append({"role": "assistant", "content": current_text})
-            
-            reward = reward_model.get_reward(current_text)
-            if reward == 1.0:
-                result[3] = True
-                result[7] = turn
-            
-            if not result[3] and turn < max_turns:
-                # 1. Generate Critique (using base model for feedback)
-                critique = generate_critique(original_base_model, tokenizer, device, math_problem, current_text, standard_answer)
-                rosa_tg_messages.append({"role": "user", "content": f"Feedback: {critique}"})
-                
-                # 2. Parameter Update (on rosa_textgrad adapter)
-                target_input_ids = gen_ids.to(device)
-                initial_context_len = rosa_tg_inputs.input_ids.shape[1]
-                labels = target_input_ids.clone()
-                labels[0, :initial_context_len] = -100
-                
-                pi_star_logits = pi_star_calculator.calculate_pi_star_logits(model, target_input_ids, labels, reward)
-                
-                model.train()
-                outputs_pre = model(target_input_ids, output_hidden_states=True)
-                
-                delta_theta = calculate_delta_theta_externally_lora_cg(
-                    model, outputs_pre.hidden_states[-1], outputs_pre.logits, pi_star_logits, labels, adapter_name='rosa_textgrad'
-                )
-                
-                if delta_theta:
-                    delta_A, delta_B = delta_theta
-                    with torch.no_grad():
-                        lm_head = model.get_submodule("base_model.model.lm_head")
-                        lm_head.lora_A['rosa_textgrad'].weight.data += delta_A.T
-                        lm_head.lora_B['rosa_textgrad'].weight.data += delta_B.T
-
-        # Break if all solved
-        if result[0] and result[3] and result[4]:
-            break
-
-    return result
 
 def worker_process(rank, problems_subset, model_name, result_queue):
     try:
@@ -970,19 +667,10 @@ def worker_process(rank, problems_subset, model_name, result_queue):
         peft_config = LoraConfig(r=1, lora_alpha=8, target_modules=["lm_head"], task_type=TaskType.CAUSAL_LM)
         model = get_peft_model(original_base_model, peft_config)
         
-        # [MODIFIED] Add second adapter for Strategy 4
-        model.add_adapter("rosa_textgrad", peft_config)
-        
         for i, problem_data in enumerate(problems_subset):
             try:
-                res = solve_problem_iteratively(problem_data, model, original_base_model, tokenizer, device)
-                print(f" [GPU{rank}], result: {res}")
-                result_queue.put({
-                    'rank': rank,
-                    'tg_solved': res[0], 'base_solved': res[1], 'rosa_solved': res[2], 'rosa_tg_solved': res[3],
-                    'tg_turn': res[4],   'base_turn': res[5],   'rosa_turn': res[6],   'rosa_tg_turn': res[7]
-                })
-                
+                turn = solve_problem_iteratively(problem_data, model, original_base_model, tokenizer, device)
+                result_queue.put(turn)
                 torch.cuda.empty_cache()
                 gc.collect()
             except Exception as e:
@@ -997,7 +685,7 @@ def main():
     
     start_time = time.time()
     print("="*80)
-    print("开始多策略对比评估 (TextGrad vs Base vs ROSA vs ROSA+TextGrad)")
+    print("开始 ROSA2 评估")
     print("="*80)
     
     num_gpus = torch.cuda.device_count()
@@ -1013,7 +701,7 @@ def main():
     #model_name = "/data_train/kitwei/model/Mistral-7B-Instruct-v0.3"
 
     #math_dataset = get_math_questions()
-    #math_dataset = get_math_500_questions()
+    math_dataset = get_math_500_questions()
     #math_dataset = get_AIME25_questions()
     #math_dataset = get_mathdial_questions()
     #math_dataset = get_gsm8k_questions()
@@ -1040,43 +728,34 @@ def main():
         p.start()
         processes.append(p)
     
-    tg_solved, base_solved, rosa_solved, rosa_tg_solved = 0, 0, 0, 0
-    tg_turns = [0]*11
-    base_turns = [0]*11
-    rosa_turns = [0]*11
-    rosa_tg_turns = [0]*11
-    
-    pbar = tqdm(total=num_problems, desc="Evaluating")
-    finished = 0
-    while finished < num_problems:
-        res = result_queue.get()
-        if res['tg_solved']: tg_solved += 1
-        if res['base_solved']: base_solved += 1
-        if res['rosa_solved']: rosa_solved += 1
-        if res['rosa_tg_solved']: rosa_tg_solved += 1
-        
-        if res['tg_turn'] <= 11: tg_turns[res['tg_turn']-1] += 1
-        if res['base_turn'] <= 11: base_turns[res['base_turn']-1] += 1
-        if res['rosa_turn'] <= 11: rosa_turns[res['rosa_turn']-1] += 1
-        if res['rosa_tg_turn'] <= 11: rosa_tg_turns[res['rosa_tg_turn']-1] += 1
-        
-        finished += 1
-        pbar.update(1)
-    pbar.close()
+    turns = [0] * MAX_TURNS
+    unsolved = 0
+    with tqdm(total=num_problems, desc="ROSA2") as pbar:
+        while sum(turns) + unsolved < num_problems:
+            try:
+                turn = result_queue.get(timeout=1)
+            except Empty:
+                if any(p.is_alive() for p in processes):
+                    continue
+                break
+            if turn is None:
+                unsolved += 1
+            else:
+                turns[turn - 1] += 1
+            pbar.update(1)
 
-    for p in processes: p.join()
-    
-    print("\n" + "="*80)
-    print(f"评估完成 (N={num_problems}) - 耗时: {time.time()-start_time:.2f}s")
-    print(f"1. TextGrad (Critique Feedback) Accuracy:   {(tg_solved/num_problems)*100:.2f}%")
-    print(f"   Turns: {tg_turns}")
-    print(f"2. Base Model (Generic Retry) Accuracy:     {(base_solved/num_problems)*100:.2f}%")
-    print(f"   Turns: {base_turns}")
-    print(f"3. ROSA (Generic + Param Update) Accuracy:  {(rosa_solved/num_problems)*100:.2f}%")
-    print(f"   Turns: {rosa_turns}")
-    print(f"4. ROSA + TextGrad (Critique + Param) Acc:  {(rosa_tg_solved/num_problems)*100:.2f}%")
-    print(f"   Turns: {rosa_tg_turns}")
-    print("="*80)
+    for p in processes:
+        p.join()
+
+    solved = sum(turns)
+    completed = solved + unsolved
+    if completed != num_problems:
+        raise RuntimeError(f"ROSA2 评估未完成，仅收到 {completed}/{num_problems} 条结果")
+    if completed:
+        print(f"评估完成 (N={completed}) - 耗时: {time.time()-start_time:.2f}s")
+        print(f"ROSA2 Accuracy: {solved / completed:.2%}")
+        print(f"各轮首次答对题数: {turns}，未答对: {unsolved}")
+
 
 if __name__ == "__main__":
     main()
